@@ -7457,30 +7457,36 @@ def _roulade_state(env: ManagerBasedRlEnv) -> tuple:
         env._roulade_max = z.clone()
         env._roulade_paid = z.clone()
         env._roulade_head_latch = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        env._roulade_is_mid = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        env._roulade_roll_sign = _ROULADE_FWD_SIGN
+        env._roulade_require_head = True
         env._roulade_last_update_step = -1
     return env._roulade_accum, env._roulade_max, env._roulade_paid
 
 
 def _update_roulade_accum(env: ManagerBasedRlEnv, asset: Entity) -> None:
-    """Integrate forward pitch rate into the per-env rotation accumulator.
+    """Integrate pitch rate into the per-env rotation accumulator.
 
     Step-guarded so that multiple reward terms reading the accumulator in the
     same control step don't double-integrate. The frontier (max) only moves
-    forward; backward rocking (wind-up) neither pays nor un-pays.
+    forward in the commanded roll direction (``env._roulade_roll_sign``: +1.0
+    forward roulade, -1.0 backward roll); rocking backwards neither pays nor
+    un-pays.
 
     SUPPORT GATE (run-1 fix): rotation is integrated only while the robot
-    touches the terrain — a roulade is a supported motion; ballistic flips
+    touches the terrain — a roll is a supported motion; ballistic flips
     accumulate nothing, so they neither get paid nor open the completion gate.
 
     Also latches env._roulade_head_latch when the head touches the ground
-    while accum is inside the first-quadrant window — the landing annuity
-    requires this, making "over the head" a hard requirement of the task.
+    while accum is inside the first-quadrant window — the forward-roulade
+    landing annuity requires this, making "over the head" a hard requirement.
     """
     _roulade_state(env)
     step = int(env.common_step_counter)
     if step != env._roulade_last_update_step:
-        omega_fwd = _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1]
-        delta = torch.nan_to_num(omega_fwd, nan=0.0) * env.step_dt
+        roll_sign = float(getattr(env, "_roulade_roll_sign", _ROULADE_FWD_SIGN))
+        omega_roll = roll_sign * asset.data.root_link_ang_vel_b[:, 1]
+        delta = torch.nan_to_num(omega_roll, nan=0.0) * env.step_dt
         supported = _sensor_any_contact(env, _ROULADE_SUPPORT_SENSOR)
         if supported is not None:
             delta = delta * supported.float()
@@ -7515,13 +7521,14 @@ def _roulade_completion_gate(
     State-based replacement for the old phase-clock landing window — it can
     only be opened by actually rotating (while SUPPORTED — the accumulator is
     contact-gated), so neither pre-roll standing nor a ballistic flip collects.
-    With require_head=True the gate additionally requires the head latch —
-    the episode must have rolled over the head to unlock the landing annuity.
+    With require_head=True (and env._roulade_require_head=True) the gate
+    additionally requires the head latch — forward roulades must roll over the
+    head to unlock the landing annuity.
     """
     _, max_accum, _ = _roulade_state(env)
     t = torch.clamp((max_accum - gate_lo) / max(gate_hi - gate_lo, 1e-6), 0.0, 1.0)
     gate = t * t * (3.0 - 2.0 * t)
-    if require_head:
+    if require_head and getattr(env, "_roulade_require_head", True):
         gate = gate * env._roulade_head_latch.float()
     return gate
 
@@ -7544,22 +7551,25 @@ def reset_roulade_state(
     tuck_overrides: Optional[dict] = None,
     tuck_factor_range: tuple = (0.3, 1.0),
     joint_noise_std: float = 0.0,
+    roll_sign: float = _ROULADE_FWD_SIGN,
+    require_head: bool = True,
 ):
     """Reset to a standing start or a mid-roll state (reverse curriculum).
 
     Standing bucket: upright (±standing_tilt_max pitch/roll noise), random yaw,
     HOME joints (left from reset_robot_joints), z in [standing_z_min, _max].
-    ``forward_vel_range`` is the élan hook: a per-env forward base velocity
-    (body x, mapped to world through the spawn yaw) sampled uniformly — 0 for
-    a standstill roll, widen it later to train rolls out of a walk.
+    ``forward_vel_range`` is the élan hook: a per-env base velocity along body
+    x (mapped to world through the spawn yaw) sampled uniformly — 0 for a
+    standstill roll, widen it later to train rolls out of a walk.
 
-    Mid-roll bucket: pitched ``midroll_pitch_min..max`` into the roll (90° =
-    on the head, 180° = on the back), random yaw, legs lerped HOME→tuck by a
-    per-env factor in ``tuck_factor_range``, z in [midroll_z_min, _max],
-    optional forward angular momentum from ``midroll_omega_range``. The
-    rotation accumulator is initialized to the spawn pitch so progress
-    accounting (and the completion gates) stay consistent: a 170° spawn only
-    gets paid for the remaining ~190°.
+    Mid-roll bucket: pitched ``roll_sign * midroll_pitch_min..max`` into the
+    roll (for ``roll_sign=+1`` forward: 90° = on the head, 180° = on the back;
+    for ``roll_sign=-1`` backward: 90° = on the back, 180° = inverted), random
+    yaw, legs lerped HOME→tuck by a per-env factor in ``tuck_factor_range``,
+    z in [midroll_z_min, _max], optional angular momentum ``roll_sign * omega``
+    from ``midroll_omega_range``. The rotation accumulator is initialized to
+    the spawn pitch magnitude so progress accounting (and the completion gates)
+    stay consistent: a 170° spawn only gets paid for the remaining ~190°.
     """
     if env_ids is None or len(env_ids) == 0:
         return
@@ -7567,6 +7577,8 @@ def reset_roulade_state(
     num = len(env_ids)
     asset: Entity = env.scene[asset_cfg.name]
     accum, max_accum, paid = _roulade_state(env)
+    env._roulade_roll_sign = float(roll_sign)
+    env._roulade_require_head = bool(require_head)
 
     total = standing_prob + midroll_prob
     is_mid = torch.rand(num, device=env.device) < (midroll_prob / max(total, 1e-6))
@@ -7575,13 +7587,13 @@ def reset_roulade_state(
     cy = torch.cos(yaw * 0.5)
     sy = torch.sin(yaw * 0.5)
 
-    # Pitch per bucket: small noise for standing, mid-roll angle otherwise.
+    # Pitch per bucket: small noise for standing, signed mid-roll angle otherwise.
     pitch = (torch.rand(num, device=env.device) * 2 - 1) * standing_tilt_max
     mid_pitch = (
         torch.rand(num, device=env.device) * (midroll_pitch_max - midroll_pitch_min)
         + midroll_pitch_min
     )
-    pitch = torch.where(is_mid, mid_pitch, pitch)
+    pitch = torch.where(is_mid, float(roll_sign) * mid_pitch, pitch)
     roll = (torch.rand(num, device=env.device) * 2 - 1) * max(standing_tilt_max, math.radians(5.0))
 
     cp = torch.cos(pitch * 0.5); sp = torch.sin(pitch * 0.5)
@@ -7622,22 +7634,21 @@ def reset_roulade_state(
         noise = torch.randn(len(mid_env_ids), len(cols), device=env.device) * joint_noise_std
         env.sim.data.qpos[mid_env_ids.unsqueeze(1), cols.unsqueeze(0)] += noise
 
-    # Mid-roll forward angular momentum: rotation about body +y. MuJoCo free
-    # joint qvel[3:6] is the angular velocity in the BODY frame, so [0, ω, 0]
-    # is the forward-roll axis regardless of spawn yaw (verified in the smoke
-    # test — a yawed spawn still rolls straight ahead in its own frame).
+    # Mid-roll angular momentum: rotation about body +y (signed by roll_sign).
+    # MuJoCo free joint qvel[3:6] is angular velocity in the BODY frame, so
+    # [0, roll_sign * ω, 0] is the roll axis regardless of spawn yaw.
     if len(mid_env_ids) > 0 and midroll_omega_range[1] > 0.0:
         omega = (
             torch.rand(len(mid_env_ids), device=env.device)
             * (midroll_omega_range[1] - midroll_omega_range[0])
             + midroll_omega_range[0]
         )
-        env.sim.data.qvel[mid_env_ids, 4] = _ROULADE_FWD_SIGN * omega
+        env.sim.data.qvel[mid_env_ids, 4] = float(roll_sign) * omega
 
-    # Élan hook: forward base velocity for STANDING spawns, body x → world xy
+    # Élan hook: base velocity for STANDING spawns, body x → world xy
     # through the spawn yaw. (0, 0) = standstill start, disabled.
     stand_env_ids = env_ids[~is_mid]
-    if len(stand_env_ids) > 0 and forward_vel_range[1] > 0.0:
+    if len(stand_env_ids) > 0 and (forward_vel_range[0] != 0.0 or forward_vel_range[1] != 0.0):
         vx = (
             torch.rand(len(stand_env_ids), device=env.device)
             * (forward_vel_range[1] - forward_vel_range[0])
@@ -7647,16 +7658,16 @@ def reset_roulade_state(
         env.sim.data.qvel[stand_env_ids, 0] = vx * torch.cos(yaw_s)
         env.sim.data.qvel[stand_env_ids, 1] = vx * torch.sin(yaw_s)
 
-    # Progress accounting: standing starts at 0, mid-roll at the spawn pitch.
+    # Progress accounting: standing starts at 0, mid-roll at the spawn pitch magnitude.
     spawn_angle = torch.where(is_mid, mid_pitch, torch.zeros_like(mid_pitch))
     accum[env_ids] = spawn_angle
     max_accum[env_ids] = spawn_angle
     paid[env_ids] = spawn_angle
-    # Head latch: mid-roll spawns are considered already past the head phase
-    # (the reverse curriculum teaches roll COMPLETION; requiring a latch they
-    # never had the chance to earn would keep their landing gate shut forever).
-    # Standing spawns must earn it by actually rolling over the head.
-    env._roulade_head_latch[env_ids] = is_mid
+    env._roulade_is_mid[env_ids] = is_mid
+    # Head latch: mid-roll spawns (and backward rolls with require_head=False)
+    # are considered already latched; forward standing spawns must earn it.
+    env._roulade_head_latch[env_ids] = is_mid if require_head else torch.ones_like(is_mid)
+
 
 
 def roulade_progress(
@@ -7930,3 +7941,73 @@ def roulade_lateral_velocity_penalty(
     """Body-frame lateral (y) linear velocity² — keeps the roll straight."""
     asset: Entity = env.scene[asset_cfg.name]
     return torch.nan_to_num(asset.data.root_link_lin_vel_b[:, 1].pow(2), nan=0.0)
+
+
+def roulade_critic_state_obs(
+    env: ManagerBasedRlEnv,
+    gate_lo: float = math.radians(260.0),
+    gate_hi: float = math.radians(330.0),
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Critic-only roll progress summary: [accum/2π, frontier/2π, is_mid, completion_gate]."""
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    accum, max_accum, _ = _roulade_state(env)
+    gate = _roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)
+    return torch.stack(
+        [
+            torch.clamp(accum / (2.0 * math.pi), -1.0, 2.0),
+            torch.clamp(max_accum / (2.0 * math.pi), 0.0, 2.0),
+            env._roulade_is_mid.float(),
+            gate,
+        ],
+        dim=-1,
+    )
+
+
+def backroll_expert_state_obs(
+    env: ManagerBasedRlEnv,
+    handover_s: float = 0.866,
+    gate_lo: float = math.radians(260.0),
+    settle_z: float = 0.105,
+    settle_tilt_deg: float = 15.0,
+    settle_omega: float = 1.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Expert-group obs for ``PpoWithBackRollExpert``: ``[mode, t_s, variant_idx]``.
+
+    - ``mode == 1``: standing spawn while ``t_s < handover_s`` (scripted backward roll).
+    - ``mode == 2``: post-handover (or mid-roll spawn) while still recovering onto feet
+      (``alpha_stand`` recovery teacher).
+    - ``mode == 0``: roll completed AND upright/settled — BC is masked off so settled
+      standing labels never conflict with ``t = 0``'s standing-to-roll launch in a
+      memoryless MLP.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    _, max_accum, _ = _roulade_state(env)
+    t_s = env.episode_length_buf.float() * float(env.step_dt)
+    is_mid = env._roulade_is_mid
+
+    scripted = (~is_mid) & (t_s < float(handover_s))
+
+    quat = asset.data.root_link_quat_w
+    up_z = torch.nan_to_num(1.0 - 2.0 * (quat[:, 1].pow(2) + quat[:, 2].pow(2)), nan=0.0)
+    z = torch.nan_to_num(
+        asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
+    )
+    omega = torch.nan_to_num(asset.data.root_link_ang_vel_b, nan=0.0).norm(dim=-1)
+    settled = (
+        (~scripted)
+        & (max_accum >= float(gate_lo))
+        & (z > float(settle_z))
+        & (up_z > math.cos(math.radians(settle_tilt_deg)))
+        & (omega < float(settle_omega))
+    )
+
+    mode = torch.full_like(t_s, 2.0)
+    mode = torch.where(scripted, torch.ones_like(mode), mode)
+    mode = torch.where(settled, torch.zeros_like(mode), mode)
+    variant = torch.zeros_like(t_s)
+    return torch.stack([mode, t_s, variant], dim=-1)
+
