@@ -163,8 +163,8 @@ def default_backroll_bc_cfg() -> dict:
         # Upweight the scripted roll phase (~25% of episode) relative to recovery frames.
         "script_weight": 3.0,
         # Fade BC linearly to fade_to so PPO polishes smoothness, DR robustness, and settle.
-        "fade_start_iter": 600,
-        "fade_end_iter": 1800,
+        "fade_start_iter": 300,
+        "fade_end_iter": 1200,
         "fade_to": 0.0,
         # Skip layout.MOUTH (index 9): PPO trains mouth tracking on its own command.
         "exclude_mouth": True,
@@ -183,9 +183,11 @@ class PpoWithBackRollExpert(PPO):
     """PPO with DAgger-style BC from ``(scripted backward roll -> alpha_stand)``."""
 
     def __init__(self, actor, critic, storage, *args, bc_cfg: dict | None = None, **kwargs) -> None:
+        import os
+
         super().__init__(actor, critic, storage, *args, **kwargs)
         self.bc_cfg = bc_cfg
-        self.bc_iter = 0
+        self.bc_iter = int(os.environ.get("MICRODUCK_BC_ITER_OFFSET", "0"))
         self._non_mouth_idx = torch.tensor(layout.NON_MOUTH, device=self.device, dtype=torch.long)
         if bc_cfg:
             self.stand = load_alpha_stand_65d(self.device, bc_cfg.get("stand_onnx_path"))

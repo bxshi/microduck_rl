@@ -69,6 +69,7 @@ def run_trial(
     duration_s: float,
     plastic_gears: bool = False,
     perturb: bool = False,
+    mouth_owner: str = "robot",
 ) -> dict:
     rng = np.random.default_rng(seed)
     vin = float(rng.uniform(*ip.BAM_VIN_RANGE)) if perturb else 7.4
@@ -149,6 +150,8 @@ def run_trial(
         obs[64] = mouth_cmd
 
         action = sess.run([out_name], {in_name: obs[None, :]})[0][0].astype(np.float32)
+        if mouth_owner == "robot":
+            action[layout.MOUTH] = mouth_cmd
         last_action = action.copy()
         target = default_q + action
         delay.command[:] = target
@@ -200,14 +203,15 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Evaluate a backward-roll ONNX policy in CPU MuJoCo + BAM M6.")
     ap.add_argument("onnx", type=str)
     ap.add_argument("--trials", type=int, default=10)
-    ap.add_argument("--duration", type=float, default=3.5)
+    ap.add_argument("--duration", type=float, default=2.2)
     ap.add_argument("--plastic-gears", action="store_true")
+    ap.add_argument("--mouth-owner", choices=("robot", "policy"), default="robot")
     args = ap.parse_args(argv)
 
     sess = ort.InferenceSession(args.onnx, providers=["CPUExecutionProvider"])
     in_shape = sess.get_inputs()[0].shape
     out_shape = sess.get_outputs()[0].shape
-    print(f"ONNX: {args.onnx}  in={in_shape}  out={out_shape}")
+    print(f"ONNX: {args.onnx}  in={in_shape}  out={out_shape}  mouth_owner={args.mouth_owner}")
     xml_path = str(
         Path(__file__).resolve().parents[1]
         / "src/mjlab_microduck/robot/microduck/scene.xml"
@@ -215,7 +219,10 @@ def main(argv: list[str] | None = None) -> int:
 
     results = []
     for i in range(args.trials):
-        r = run_trial(sess, xml_path, seed=i, duration_s=args.duration, plastic_gears=args.plastic_gears, perturb=(i > 0))
+        r = run_trial(
+            sess, xml_path, seed=i, duration_s=args.duration,
+            plastic_gears=args.plastic_gears, perturb=(i > 0), mouth_owner=args.mouth_owner,
+        )
         results.append(r)
         tag = "PASS" if r["passed"] else "FAIL"
         r_s = f"{r['rolled_at']:.2f}s" if r["rolled_at"] is not None else "none"
